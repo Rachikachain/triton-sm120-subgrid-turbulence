@@ -1,0 +1,6 @@
+numpy>=1.26
+pytest>=8.0
+# Optional GPU runtime:
+# torch>=2.4
+# triton>=3.0
+# matplotlib>=3.8

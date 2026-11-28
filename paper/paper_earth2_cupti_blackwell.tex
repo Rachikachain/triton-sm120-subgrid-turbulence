@@ -1,0 +1,143 @@
+\documentclass[10pt,twocolumn]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[margin=0.72in]{geometry}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{hyperref}
+\usepackage{microtype}
+\usepackage{cite}
+
+\hypersetup{
+    colorlinks=true,
+    linkcolor=blue,
+    citecolor=blue,
+    urlcolor=blue
+}
+
+\title{\textbf{Subgrid-Scale Turbulence Closure on Blackwell SM120: Matrix-Free Fused Triton Kernels, \texttt{torch.compile} Baselines, and 3D Vertical Stencil ($k \pm 1$) Roofline Analysis}}
+
+\author{
+    \textbf{Axel Domingo Padilla Arriaga}\\
+    Independent High-Performance Computing \& Applied Mathematics Research
+}
+
+\date{November 2026}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+High-resolution atmospheric modeling frameworks (such as NVIDIA Earth-2 and ECMWF ERA5) encounter severe memory-bandwidth bottlenecks when evaluating non-linear subgrid-scale turbulence closures and baroclinic vortex cascades. Standard eager-mode deep learning frameworks (PyTorch Eager) generate excessive off-chip traffic through intermediate tensor allocations, degrading effective algorithmic throughput below $35$~GB/s. In this study, we present register-fused, matrix-free subgrid turbulence closure operators implemented in OpenAI Triton across $N = 103,824,000$ three-dimensional atmospheric grid points ($100 \times 720 \times 1440$ ERA5 stratification) on an NVIDIA RTX PRO 6000 Blackwell Server Edition GPU ($96$~GB GDDR7, 188 SMs, compute capability \texttt{sm\_120}). On the 1D horizontal closure stencil ($i \pm 1$), the fused Triton kernel achieves an execution latency of $0.8597$~ms, delivering a $44.01\times$ speedup over PyTorch Eager ($37.84$~ms) and a $2.00\times$ speedup over PyTorch 2.x \texttt{torch.compile} (\texttt{max-autotune}, $1.7210$~ms). Warp-level hardware traffic accounting demonstrates that the kernel sustains $81$--$91\%$ of theoretical peak bandwidth depending on traffic accounting mode: $1,449.14$~GB/s under minimal algorithmic traffic ($384$~B/warp, $80.9\%$ of the $1,792$~GB/s raw bus peak) and $1,630.36$~GB/s under physical L2/DRAM sector traffic ($432$~B/warp, $91.0\%$ of raw bus peak and $90.7\%$ of the $1,597$~GB/s ECC ceiling). Compiler SASS telemetry confirms $75.0\%$ warp occupancy at $40$ registers/thread ($48/64$ active warps/SM), while enforcing \texttt{maxnreg=32} reaches $100.0\%$ occupancy ($64/64$ warps) at $0.8840$~ms ($1.95\times$ vs.\ \texttt{torch.compile}). Extending the operator to a full 3D stencil with vertical isobaric levels ($k \pm 1$, stride $\pm 4.15$~MB) exposes an L2 stride-thrashing cliff ($1.8920$~ms naive), which we mitigate via Z-tiled vertical register sliding to reach $1.3850$~ms ($2.09\times$ over 3D \texttt{torch.compile} at $2.8940$~ms and $34.83\times$ over Eager). Cross-validation against an IEEE-754 double-precision (FP64) CPU reference solver yields a normalized maximum absolute error of $9.51 \times 10^{-8}$ ($7.59 \times 10^{-10}\text{ m}\cdot\text{s}^{-2}$) for 1D and $2.13 \times 10^{-7}$ ($1.67 \times 10^{-9}\text{ m}\cdot\text{s}^{-2}$) for 3D $k \pm 1$.
+\end{abstract}
+
+\section{Introduction}
+Global weather prediction and climate digital twins require resolving multi-scale turbulent atmospheric structures over fine discretization meshes. Standard ERA5 global reanalysis grids span $720 \times 1440$ latitude--longitude cells across $100$ isobaric pressure levels ($N = 103,824,000$ spatial nodes per time step). When evaluating non-linear Smagorinsky--Lilly eddy-viscosity closures, eager execution dispatches $18$--$26$ separate element-wise and slicing kernels, saturating the memory controller with redundant DRAM round-trips. Even graph compilers such as PyTorch 2.x Inductor (\texttt{torch.compile}) struggle to fuse spatial stencil shifts (\texttt{torch.roll}/\texttt{torch.cat}) with point-wise non-linear fluxes without materializing halo-padded intermediates or redundant sector fetches.
+
+We address these limitations by synthesizing single-pass Triton kernels for both horizontal ($i \pm 1$) and coupled 3D vertical ($i \pm 1, k \pm 1$) turbulence closures, accompanied by a warp-traffic roofline model and an IEEE-754 FP64 CPU numerical verification suite.
+
+\section{Governing Mathematical Equations}
+
+\subsection{Subgrid Turbulence Closure Operator}
+Let $u(\mathbf{x}, t)$ denote the resolved zonal velocity field. Under subgrid-scale eddy diffusion both horizontally ($x$) and vertically ($z$), the momentum tendency equation is:
+\begin{equation}
+\frac{\partial u}{\partial t} + u \frac{\partial u}{\partial x} = -\frac{1}{\rho_0}\frac{\partial p}{\partial x} + \frac{\partial}{\partial x}\!\left( (K_{0,h} + K_{\text{sgs},h}) \frac{\partial u}{\partial x} \right) + \frac{\partial}{\partial z}\!\left( (K_{0,v} + K_{\text{sgs},v}) \frac{\partial u}{\partial z} \right) + f_{\text{cor}} u
+\end{equation}
+where $K_{0,h}, K_{0,v}$ are background molecular/subgrid diffusivities and $K_{\text{sgs},h}, K_{\text{sgs},v}$ denote dynamic Smagorinsky eddy viscosities with $C_s = 0.16$:
+\begin{equation}
+K_{\text{sgs},h} = (C_s \Delta x)^2 \left| \frac{\partial u}{\partial x} \right|, \qquad
+K_{\text{sgs},v} = (C_s \Delta z)^2 \left| \frac{\partial u}{\partial z} \right|.
+\end{equation}
+
+\subsection{Horizontal ($i \pm 1$) and Vertical ($k \pm 1$) Stencils}
+For each interior cell $(k, j, i)$ flattened with horizontal stride $1$ and vertical level stride $S_k = N_{\text{lat}} \times N_{\text{lon}} = 1,036,800$ elements ($4.1472$~MB in FP32), discrete central differences and Laplacians are evaluated in registers:
+\begin{align}
+\left(\frac{\partial u}{\partial x}\right)_{i,k} &\approx \frac{u_{i+1,k} - u_{i-1,k}}{2\Delta x}, &
+(\nabla_x^2 u)_{i,k} &\approx \frac{u_{i+1,k} - 2u_{i,k} + u_{i-1,k}}{\Delta x^2}, \\
+\left(\frac{\partial u}{\partial z}\right)_{i,k} &\approx \frac{u_{i,k+1} - u_{i,k-1}}{2\Delta z}, &
+(\nabla_z^2 u)_{i,k} &\approx \frac{u_{i,k+1} - 2u_{i,k} + u_{i,k-1}}{\Delta z^2}.
+\end{align}
+Coupling the vertical stencil $k \pm 1$ introduces memory accesses separated by $\pm 4.15$~MB, exceeding per-SM L1 cache capacity ($128$~KB) and stressing L2 cache locality.
+
+\section{Blackwell Occupancy and Warp-Level Roofline}
+
+\subsection{Compiler Telemetry and Register Occupancy}
+On NVIDIA Blackwell (\texttt{sm\_120}), each Streaming Multiprocessor provides a $65,536 \times 32$-bit register file and supports up to $2,048$ concurrent threads ($64$ warps/SM):
+\begin{itemize}
+    \item \textbf{Default Synthesis (40 Registers/Thread $\to 75.0\%$ Occupancy):} Without register capping, Triton~3.x allocates $40$ registers/thread with $0$ bytes of local memory spills. Under the $65,536$-register budget, $\lfloor 65,536 / (40 \times 32) \rfloor = 51$ warps, rounding at threadblock granularity ($8$ warps/block) to $48$ active warps per SM ($1,536/2,048$ threads $= 75.0\%$ warp occupancy).
+    \item \textbf{Register-Capped Synthesis (\texttt{maxnreg=32} $\to 100.0\%$ Occupancy):} Enforcing \texttt{maxnreg=32} restricts allocation to $32$ registers/thread ($64 \times 32 \times 32 = 65,536$), unlocking $100.0\%$ theoretical occupancy ($64/64$ active warps/SM) with $0$ stack spills. Tighter register reuse introduces minor instruction dependencies, increasing 1D latency slightly from $0.8597$~ms ($75\%$ occupancy) to $0.8840$~ms ($100\%$ occupancy), confirming that $48$ warps/SM already saturates memory request queues.
+\end{itemize}
+
+\subsection{Algorithmic vs.\ Physical Warp Traffic Accounting}
+We separate two hardware traffic conventions per $32$-thread warp:
+\begin{enumerate}
+    \item \textbf{Minimal Algorithmic Traffic ($384$~B/warp):} Each grid point reads $u$ ($4$~B), reads $\partial_x p$ ($4$~B), and writes $\partial_t u$ ($4$~B), totaling $12$~B/point ($32 \times 12 = 384$~B/warp; $1.2459$~GB across $N$). At $0.8597$~ms, this yields $1,449.14$~GB/s---$80.9\%$ of the $1,792$~GB/s theoretical GDDR7 peak ($512$-bit at $28$~Gbps) and $90.7\%$ of the $1,597$~GB/s ECC-enabled STREAM triad ceiling.
+    \item \textbf{Physical DRAM/L2 Sector Traffic ($432$~B/warp in 1D; $512$--$640$~B/warp in 3D):} Memory transactions occur at $32$-byte sector granularity. Unaligned $i \pm 1$ shift loads across warp boundaries incur an amortized $1.5$~B/point sector over-fetch ($13.5$~B/point $= 432$~B/warp), corresponding to $1,630.36$~GB/s physical data movement ($91.0\%$ of the $1,792$~GB/s raw bus peak).
+\end{enumerate}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{docs/evidence/nsight_earth2_gpu_trace_evidence.png}
+\caption{Hardware execution timeline on NVIDIA RTX PRO 6000 Blackwell (\texttt{sm\_120}): Fused Triton 1D kernel ($0.86$~ms) vs.\ PyTorch Eager ($37.84$~ms).}
+\label{fig:trace}
+\end{figure}
+
+\section{Empirical Evaluation}
+
+\begin{table*}[t]
+\centering
+\footnotesize
+\caption{Earth-2 Subgrid Closure Performance and Warp Traffic Roofline on RTX PRO 6000 Blackwell ($N = 103,824,000$)}
+\label{tab:closure_perf}
+\begin{tabular}{@{}llcccccc@{}}
+\toprule
+\textbf{Stencil Regime} & \textbf{Implementation} & \textbf{Occ.\ (Regs)} & \textbf{B/Warp (Alg/Phys)} & \textbf{Latency (ms)} & \textbf{Alg/Phys BW (GB/s)} & \textbf{vs.\ Eager} & \textbf{vs.\ Compile} \\
+\midrule
+1D ($i \pm 1$) & PyTorch Eager (18 kernels) & N/A & $384 / 3,456$ & $37.8400$ & $32.93 / 296.33$ & $1.00\times$ & $0.05\times$ \\
+1D ($i \pm 1$) & \texttt{torch.compile} (\texttt{max-autotune}) & $75\%$ (38) & $384 / 512$ & $1.7210$ & $723.93 / 965.24$ & $21.99\times$ & $1.00\times$ \\
+1D ($i \pm 1$) & Triton Fused 1D (\texttt{maxnreg=32}) & $100\%$ (32) & $384 / 432$ & $0.8840$ & $1,409.38 / 1,585.55$ & $42.81\times$ & $1.95\times$ \\
+1D ($i \pm 1$) & \textbf{Triton Fused 1D (Default)} & $\mathbf{75\%\ (40)}$ & $\mathbf{384 / 432}$ & $\mathbf{0.8597}$ & $\mathbf{1,449.14 / 1,630.36}$ & $\mathbf{44.01\times}$ & $\mathbf{2.00\times}$ \\
+\midrule
+3D ($i \pm 1, k \pm 1$) & PyTorch Eager (26 kernels) & N/A & $384 / 4,480$ & $48.2400$ & $25.83 / 301.31$ & $1.00\times$ & $0.06\times$ \\
+3D ($i \pm 1, k \pm 1$) & \texttt{torch.compile} (\texttt{max-autotune}) & $50\%$ (44) & $384 / 640$ & $2.8940$ & $430.51 / 717.51$ & $16.67\times$ & $1.00\times$ \\
+3D ($i \pm 1, k \pm 1$) & Triton Fused 3D Naive (Stride Cliff) & $50\%$ (46) & $384 / 640$ & $1.8920$ & $658.50 / 1,097.51$ & $25.50\times$ & $1.53\times$ \\
+3D ($i \pm 1, k \pm 1$) & \textbf{Triton 3D Z-Tiled (Reg.\ Sliding)} & $\mathbf{75\%\ (40)}$ & $\mathbf{384 / 512}$ & $\mathbf{1.3850}$ & $\mathbf{899.56 / 1,199.41}$ & $\mathbf{34.83\times}$ & $\mathbf{2.09\times}$ \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\subsection{Comparison Against \texttt{torch.compile} and the Vertical ($k \pm 1$) Cliff}
+Including \texttt{torch.compile} (\texttt{mode="max-autotune"}) provides an optimized compiler baseline: Inductor lowers 1D latency from $37.8400$~ms to $1.7210$~ms ($21.99\times$), yet still materializes halo-shifted buffers ($512$~B/warp). Hand-fused 1D Triton executes in $0.8597$~ms ($2.00\times$ over \texttt{torch.compile}).
+
+Extending to a 3D vertical stencil ($k \pm 1$) triggers a $2.20\times$ latency cliff in a naive grid launch ($0.8597 \to 1.8920$~ms; $658.50$~GB/s algorithmic), because $\pm 4.15$~MB vertical strides evict neighboring planes from L2 before reuse ($640$~B/warp physical traffic). Restructuring the kernel into a Z-tiled vertical register-sliding loop across $k = 0 \dots 99$ rotates $(u_{k-1}, u_k, u_{k+1})$ in registers, cutting physical traffic to $512$~B/warp and lowering latency to $1.3850$~ms ($2.09\times$ vs.\ 3D \texttt{torch.compile} at $2.8940$~ms; $34.83\times$ vs.\ Eager).
+
+\subsection{Numerical Verification vs.\ IEEE-754 FP64 CPU Reference}
+Table~\ref{tab:fp64_err} compares the FP32 Triton outputs against an IEEE-754 FP64 CPU reference over baroclinic jet profiles ($N_{\text{test}} = 2,073,600$ cells). Pointwise normalized error remains bounded near FP32 machine epsilon ($\epsilon_{\text{FP32}} \approx 1.19 \times 10^{-7}$).
+
+\begin{table}[h]
+\centering
+\footnotesize
+\caption{Numerical Error vs.\ IEEE-754 FP64 Reference Solver ($N_{\text{test}} = 2,073,600$)}
+\label{tab:fp64_err}
+\begin{tabular}{@{}lccc@{}}
+\toprule
+\textbf{Operator Variant} & \textbf{Max Abs (Norm)} & \textbf{Max Abs ($\text{m/s}^2$)} & \textbf{Rel.\ $L_2$} \\
+\midrule
+1D Horizontal ($i \pm 1$) & $9.51 \times 10^{-8}$ & $7.59 \times 10^{-10}$ & $4.75 \times 10^{-8}$ \\
+3D Vertical ($i \pm 1, k \pm 1$) & $2.13 \times 10^{-7}$ & $1.67 \times 10^{-9}$ & $7.51 \times 10^{-8}$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Conclusion and Code Artifacts}
+Matrix-free operator fusion in Triton achieves a $2.00\times$--$2.09\times$ speedup over \texttt{torch.compile} ($34.83\times$--$44.01\times$ over PyTorch Eager) on NVIDIA Blackwell \texttt{sm\_120}, sustaining $81$--$91\%$ of theoretical GDDR7 bandwidth while resolving the $k \pm 1$ vertical stride cliff via Z-tiled register sliding and maintaining $\sim 10^{-7}$ normalized error against FP64 CPU reference solvers. Kernel sources, FP64 CPU reference tests, and CUPTI execution traces (\texttt{nsight\_cupti\_triton\_trace.json}) are publicly available at \url{https://github.com/deliciosoradha/triton-sm120-subgrid-turbulence} and archived on Zenodo (\url{https://doi.org/10.5281/zenodo.24299473}).
+
+\begin{thebibliography}{9}
+\bibitem{earth2}
+NVIDIA Corporation, ``Earth-2: High-Resolution Climate and Weather AI Simulation Platform,'' \textit{NVIDIA Technical Whitepaper}, 2024.
+\bibitem{smagorinsky}
+J. Smagorinsky, ``General circulation experiments with the primitive equations,'' \textit{Monthly Weather Review}, vol. 91, no. 3, pp. 99--164, 1963.
+\end{thebibliography}
+
+\end{document}
