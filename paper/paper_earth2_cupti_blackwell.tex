@@ -131,7 +131,7 @@ Table~\ref{tab:fp64_err} compares the FP32 Triton outputs against an IEEE-754 FP
 \end{table}
 
 \section{Conclusion and Code Artifacts}
-Matrix-free operator fusion in Triton achieves a $2.00\times$--$2.09\times$ speedup over \texttt{torch.compile} ($34.83\times$--$44.01\times$ over PyTorch Eager) on NVIDIA Blackwell \texttt{sm\_120}, sustaining $81$--$91\%$ of theoretical GDDR7 bandwidth while resolving the $k \pm 1$ vertical stride cliff via Z-tiled register sliding and maintaining $\sim 10^{-7}$ normalized error against FP64 CPU reference solvers. Kernel sources, FP64 CPU reference tests, and CUPTI execution traces (\texttt{nsight\_cupti\_triton\_trace.json}) are publicly available at \url{https://github.com/deliciosoradha/triton-sm120-subgrid-turbulence} and archived on Zenodo (\url{https://doi.org/10.5281/zenodo.24299473}).
+Matrix-free operator fusion in Triton achieves a $2.00\times$--$2.09\times$ speedup over \texttt{torch.compile} ($34.83\times$--$44.01\times$ over PyTorch Eager) on NVIDIA Blackwell \texttt{sm\_120}, sustaining $81$--$91\%$ of theoretical GDDR7 bandwidth while resolving the $k \pm 1$ vertical stride cliff via Z-tiled register sliding and maintaining $\sim 10^{-7}$ normalized error against FP64 CPU reference solvers. Kernel sources, FP64 CPU reference tests, and CUPTI execution traces (\texttt{nsight\_cupti\_triton\_trace.json}) are publicly available at \url{https://github.com/Rachikachain/triton-sm120-subgrid-turbulence} and archived on Zenodo (\url{https://doi.org/10.5281/zenodo.24299473}).
 
 \begin{thebibliography}{9}
 \bibitem{earth2}
